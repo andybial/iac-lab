@@ -1,0 +1,117 @@
+name: IaC lab – wdrożenie środowiska dev
+ 
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:          # możliwość ręcznego uruchomienia
+ 
+permissions:
+  id-token: write             # wymagane do uzyskania tokenu OIDC
+  contents: read
+ 
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+ 
+env:
+  RESOURCE_GROUP: rg-iac-lab-dev
+  TEMPLATE: infra/main.bicep
+  PARAMS: infra/params/dev.bicepparam
+ 
+jobs:
+  validate:
+    name: Walidacja i what-if
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+ 
+      - name: Logowanie do Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+ 
+      - name: Lint i kompilacja Bicep
+        run: |
+          az bicep install
+          az bicep version
+          az bicep lint --file $TEMPLATE
+          az bicep build --file $TEMPLATE --stdout > /dev/null
+ 
+      - name: Walidacja wdrożenia (ARM)
+        run: |
+          az deployment group validate \
+            --resource-group $RESOURCE_GROUP \
+            --template-file $TEMPLATE \
+            --parameters $PARAMS \
+            --output none
+ 
+      - name: Podgląd zmian (what-if)
+        run: |
+          az deployment group what-if \
+            --resource-group $RESOURCE_GROUP \
+            --template-file $TEMPLATE \
+            --parameters $PARAMS \
+            --exclude-change-types NoChange Ignore | tee whatif.txt
+          {
+            echo "## What-if: $RESOURCE_GROUP"
+            echo '```'
+            cat whatif.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+ 
+  deploy:
+    name: Wdrożenie infrastruktury i aplikacji
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+ 
+      - name: Logowanie do Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+ 
+      - name: Wdrożenie infrastruktury (Bicep)
+        id: infra
+        run: |
+          set -euo pipefail
+          WEBAPP=$(az deployment group create \
+            --resource-group $RESOURCE_GROUP \
+            --name gh-run-${{ github.run_number }}-${{ github.run_attempt }} \
+            --template-file $TEMPLATE \
+            --parameters $PARAMS \
+            --query properties.outputs.webAppName.value -o tsv)
+          if [ -z "$WEBAPP" ]; then echo "Brak nazwy aplikacji w outputs"; exit 1; fi
+          echo "webapp=$WEBAPP" >> "$GITHUB_OUTPUT"
+ 
+      - name: Pakowanie aplikacji
+        run: cd app && zip -r ../app.zip . -x "__pycache__/*" ".venv/*"
+ 
+      - name: Wdrożenie aplikacji
+        run: |
+          az webapp deploy \
+            --resource-group $RESOURCE_GROUP \
+            --name ${{ steps.infra.outputs.webapp }} \
+            --src-path app.zip \
+            --type zip
+ 
+      - name: Test działania (smoke test)
+        env:
+          WEBAPP: ${{ steps.infra.outputs.webapp }}
+        run: |
+          BASE="https://${WEBAPP}.azurewebsites.net"
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 20 "$BASE/health"; then
+              echo
+              curl -fsS --max-time 20 "$BASE/" | tee response.json
+              grep -q '"environment":"dev"\|"environment": "dev"' response.json \
+                && { echo; echo "OK"; exit 0; } \
+                || { echo "Nieoczekiwana wartość pola environment"; exit 1; }
+            fi
+            echo "Próba $i nieudana – ponowienie za 15 s"; sleep 15
+          done
+          exit 1

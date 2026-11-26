@@ -1,0 +1,6 @@
+# .gitignore
+*.zip
+infra/main.json
+infra/modules/storage.json
+.venv/
+__pycache__/
